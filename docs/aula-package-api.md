@@ -1,8 +1,8 @@
 # Aula Python Package API Reference
 
-> **Package:** `aula==1.24.0`
+> **Package:** `aula==1.27.0`
 > **Source:** `../aula` (relative to this repo)
-> **Last updated:** 2026-11-26
+> **Last updated:** 2026-12-07
 
 ---
 
@@ -276,6 +276,12 @@ AulaWidgetsClient(api_client: _WidgetRequestClient) -> None
 | `get_momo_courses` | `async get_momo_courses(children: list[str], institutions: list[str], session_uuid: str) -> list[MomoUserCourses]` | Fetch MoMo courses (widget v1.3) |
 | `get_momo_reminders` | `async get_momo_reminders(children: list[str], institutions: list[str], session_uuid: str, from_date: str, due_no_later_than: str) -> list[UserReminders]` | Fetch MoMo reminders (widget v1.10) |
 | `get_library_status` | `async get_library_status(widget_id: str, children: list[str], institutions: list[str], session_uuid: str) -> LibraryStatus` | Fetch library status from Cicero (widget v1.6) |
+| `get_sfoweb_children_status` | `async get_sfoweb_children_status(context: WidgetContext, children: Sequence[Child]) -> dict[str, SfoWebStatus]` | SFOweb (Tabulex) attendance status of every child SFOweb shows, keyed by SFOweb child id (widget `0053`, 1.25.0). Raises `SfoWebNotSignedIn`, `SfoWebWrongChildSession` |
+
+`get_sfoweb_children_status` keeps the SFOweb session between calls and signs on again only
+when SFOweb stops accepting it. SFOweb knows no Aula ids, so each status gets `aula_child_id`
+from the child in `children` with the same name; a status that matches no child, or several,
+keeps `aula_child_id=None`.
 
 `_EasyIQContext` (1.19.0) is a private frozen dataclass: `token` (the raw widget token),
 `institution_filter`, `guardian_login`, `child_user_ids`, `widget_id` and `child_user_id`.
@@ -1157,6 +1163,33 @@ class LibraryLoan(AulaDataClass):
     cover_image_url: str = ""
 ```
 
+### SfoWebChild / SfoWebStatus
+
+**New in 1.25.0.** Parsed from SFOweb's HTML pages, not from JSON.
+
+```python
+@dataclass
+class SfoWebChild(AulaDataClass):
+    sfoweb_child_id: str   # SFOweb's own id; also how a page names its child
+    name: str
+    selector: str          # "<sfoweb_child_id>|<institution>|<n>", posted to switch child
+
+class SfoWebState(StrEnum):
+    NOT_PRESENT = "not_present"
+    PRESENT = "present"
+    CHECKED_OUT = "checked_out"
+
+@dataclass
+class SfoWebStatus(AulaDataClass):
+    state: SfoWebState | None
+    check_in_time: time | None = None
+    check_out_time: time | None = None
+    raw_text: str | None = None
+    sfoweb_child_id: str | None = None
+    name: str | None = None
+    aula_child_id: int | None = None   # matched by name, see get_sfoweb_children_status
+```
+
 ### Presence Templates
 
 ```python
@@ -1467,7 +1500,16 @@ EasyIQWrongChildSession  — The portal session is on a different child than the
                            one asked for; the read that followed would return
                            someone else's week. Raised by
                            confirm_easyiq_session_child.
+SfoWebNotSignedIn        — SFOweb showed no signed-in page even right after
+                           signing on (1.25.0).
+SfoWebWrongChildSession  — An SFOweb page shows another child than the one
+                           switched to (1.25.0).
 ```
+
+`EasyIQChildrenUnidentified` (1.25.0) subclasses `RuntimeError`, which the EasyIQ readers
+raised bare before: the portal did not say which children it knows, and the account has
+several, so no read can be trusted to be for the right child. Code that caught
+`RuntimeError` keeps working.
 
 ---
 
@@ -1527,6 +1569,7 @@ MIN_UDDANNELSE_UGEPLAN_WIDGETS = (WIDGET_MIN_UDDANNELSE_UGEPLAN, WIDGET_MIN_UDDA
 WIDGET_MEEBOOK = "0004"
 WIDGET_HUSKELISTEN = "0062"
 WIDGET_DOCENDO = "0057"   # 1.14.0
+WIDGET_SFOWEB = "0053"    # 1.25.0
 ```
 
 ### Auth URLs
@@ -1591,6 +1634,7 @@ class HttpClient(Protocol):
         headers: dict[str, str] | None = None,
         params: dict[str, Any] | None = None,
         json: Any | None = None,
+        data: Any | None = None,          # 1.25.0, form body
     ) -> HttpResponse: ...
 
     async def download_bytes(self, url: str, *, max_bytes: int | None = None) -> bytes: ...
@@ -1599,7 +1643,8 @@ class HttpClient(Protocol):
 ```
 
 Since 1.22.0 a custom implementation must accept the keyword-only `max_bytes` on
-`download_bytes`.
+`download_bytes`, and since 1.25.0 the keyword-only `data` on `request`, which SFOweb uses
+to post forms.
 
 ### HttpResponse
 
@@ -1609,10 +1654,16 @@ class HttpResponse:
     status_code: int
     data: Any = None                    # Pre-parsed JSON
     headers: dict[str, str] = field(default_factory=dict)
+    text: str = ""                      # 1.25.0, the body as text (SFOweb's HTML)
+    url: str = ""                       # 1.25.0, the final URL after redirects
 
     def json(self) -> Any: ...          # Returns self.data (sync)
     def raise_for_status(self) -> None: ...  # Maps status codes to exceptions
 ```
+
+Since 1.25.0 a body that is not JSON raises `AulaResponseError` from an Aula read, as
+documented for other unexpected shapes. Before, a custom `HttpClient` whose `json()` raised
+let a bare `ValueError` escape.
 
 ### HttpxHttpClient
 
@@ -1640,7 +1691,31 @@ class HttpxHttpClient:
 
 **Module:** `aula.auth.mitid_client` (low-level), `aula.auth_flow` (high-level)
 
+Since 1.26.0 the login client is a clean-room rewrite. `MitIDAuthClient` does the OAuth
+start, the UniLogin broker pages and the token requests; the MitID part at NemLog-in lives
+in `aula.auth.nemlogin`, which knows nothing about Aula. The public signatures below did not
+change. 1.26.0 also long-polls the MitID app status the way the web client does, so a poll
+waits until something changes instead of returning at once.
+
 ### High-Level Functions
+
+#### refresh_tokens()
+
+**New in 1.27.0**, exported from `aula` and `aula.auth`.
+
+```python
+async def refresh_tokens(
+    refresh_token: str, httpx_client: httpx.AsyncClient | None = None
+) -> dict[str, Any]
+```
+
+Swaps a refresh token for new tokens at Aula's token server, without a login client. Uses
+`httpx_client` without closing it, or makes and closes its own. The result keeps the old
+`refresh_token` when the server does not rotate it, and has `expires_at` set. It raises only
+`MitIDAuthError` subclasses: `OAuthError` when the server refuses the refresh token,
+`NetworkError` when it cannot answer, `TokenServerUnavailableError` for a 408, 5xx or
+redirect, and `RateLimitedError` for a 429. `create_client()`'s automatic refresh and
+`authenticate()` go through it.
 
 #### authenticate()
 
@@ -1976,6 +2051,7 @@ from aula import (
     AulaResponseError, AulaLoginRequiredError,
     AulaRefreshTokenConflictError,        # 1.24.0
     authenticate_and_create_client,       # 1.24.0
+    refresh_tokens,                       # 1.27.0
     TerminalQRDisplay,                    # 1.19.0
     TokenStorage, FileTokenStorage,
     Profile, Child, DailyOverview, Message, MessageThread,
@@ -1991,6 +2067,9 @@ The EasyIQ exceptions and the widget helpers live with the widget client:
 ```python
 from aula.widgets import EasyIQChildNotInPortal, EasyIQWrongChildSession
 from aula.widgets import WidgetContext, easyiq_child_user_ids   # 1.17.0
+from aula.widgets import (                                       # 1.25.0
+    EasyIQChildrenUnidentified, SfoWebNotSignedIn, SfoWebWrongChildSession,
+)
 ```
 
 Auth exceptions are not re-exported either:
@@ -2016,6 +2095,7 @@ from aula.models import (
     ChildPresenceState, PresenceConfiguration,
     PresenceWeekOverview, PresenceDay, PresenceActivity,
     MeetingBooking, merge_duplicate_lessons,
+    SfoWebChild, SfoWebState, SfoWebStatus,   # 1.25.0
 )
 from aula.models.pagination import PaginationResult
 from aula.api_client import ThreadScanLimitError
